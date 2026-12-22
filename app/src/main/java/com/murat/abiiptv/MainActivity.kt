@@ -41,6 +41,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import java.io.File
@@ -63,7 +64,7 @@ private val OTHER_AGENTS = listOf("IPTVSmartersPlayer", "okhttp/4.12.0", "Lavf/6
 private const val ALL = "Tümü"
 private const val FAV = "★ Favoriler"
 
-data class Channel(val name: String, val url: String, val group: String, val logo: String?, val agent: String?, val referer: String?)
+data class Channel(val name: String, val url: String, val group: String, val logo: String?, val agent: String?, val referer: String?, val tvgId: String = "", val catchup: String = "", val source: String = "", val days: Int = 0)
 
 class MainActivity : ComponentActivity() {
     var onKey: (Int) -> Boolean = { false }
@@ -89,11 +90,12 @@ private fun App(activity: MainActivity) {
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(DefaultDataSource.Factory(context, http)))
             .build()
     }
+    var intro by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
     var channels by remember { mutableStateOf(emptyList<Channel>()) }
     var current by remember { mutableStateOf<Channel?>(null) }
     var group by remember { mutableStateOf(ALL) }
     var search by remember { mutableStateOf("") }
-    var link by remember { mutableStateOf(prefs.getString("playlist_url", "") ?: "") }
+    var link by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())!!.toSet()) }
     var status by remember { mutableStateOf("") }
     var full by remember { mutableStateOf(false) }
@@ -110,7 +112,24 @@ private fun App(activity: MainActivity) {
         }
     }
 
+    var epg by remember { mutableStateOf(emptyMap<String, List<Programme>>()) }
+    var epgLink by remember { mutableStateOf(prefs.getString("epg", "") ?: "") }
+    var guide by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(prefs.getStringSet("locked", emptySet())!!.toSet()) }
+    var pin by remember { mutableStateOf(prefs.getString("pin", "") ?: "") }
+    var unlocked by remember { mutableStateOf(false) }
+    var ask by remember { mutableStateOf<Pair<String, (String) -> Unit>?>(null) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    val records = remember { File(context.getExternalFilesDir(null), "kayit").apply { mkdirs() } }
+
+    fun blocked(c: Channel) = pin.isNotEmpty() && !unlocked && c.group in locked
+    fun withPin(action: () -> Unit) {
+        if (pin.isEmpty() || unlocked) action()
+        else ask = "PIN girin" to { entered -> if (entered == pin) { unlocked = true; ask = null; action() } else status = "Yanlış PIN" }
+    }
+
     fun play(c: Channel) {
+        if (blocked(c)) { withPin { current = null; unlocked = true; status = "Kilit açıldı, kanalı tekrar seçin" }; return }
         current = c
         attempt = 0
         player.stop()
@@ -124,7 +143,7 @@ private fun App(activity: MainActivity) {
     }
 
     fun zap(step: Int) {
-        val list = if (visible.isEmpty()) channels else visible
+        val list = (if (visible.isEmpty()) channels else visible).filter { !blocked(it) }
         if (list.isEmpty()) return
         val i = list.indexOf(current)
         play(list[if (i < 0) 0 else (i + step).mod(list.size)])
@@ -135,35 +154,119 @@ private fun App(activity: MainActivity) {
         prefs.edit().putStringSet("favorites", favorites).apply()
     }
 
-    fun load(read: () -> String) {
+    val dir = remember { File(context.filesDir, "lists").apply { mkdirs() } }
+    var files by remember { mutableStateOf(emptyList<File>()) }
+    val opts = remember { mutableStateMapOf<String, Int>().apply { OPTIONS.forEach { put(it.key, if (it.key == "sleep") 0 else prefs.getInt(it.key, it.initial)) } } }
+
+    suspend fun refresh() {
+        val (found, list) = withContext(Dispatchers.IO) {
+            val found = dir.listFiles().orEmpty().sortedBy { it.name }
+            found to found.flatMap { parseM3u(it.readText()) }
+        }
+        files = found
+        channels = list
+        val address = epgLink.ifBlank {
+            withContext(Dispatchers.IO) {
+                found.firstNotNullOfOrNull { f -> f.useLines { l -> l.firstOrNull() }?.let { Regex("(?:url-tvg|x-tvg-url)=\"([^\",]+)").find(it)?.groupValues?.get(1) } }
+            }.orEmpty()
+        }
+        if (address.isNotBlank()) scope.launch {
+            try {
+                val ids = list.map { it.tvgId }.toSet()
+                epg = withContext(Dispatchers.IO) { loadEpg(address, ids) }
+                if (epg.isEmpty()) status = "Rehberde kanallarınızla eşleşen program yok"
+            } catch (e: Exception) { status = "Rehber yüklenemedi: ${e.message}" }
+        }
+    }
+
+    fun load(address: String?, read: () -> String) {
         scope.launch {
             status = "Liste yükleniyor…"
             try {
-                val list = withContext(Dispatchers.IO) {
+                val name = "${System.currentTimeMillis()}.m3u"
+                withContext(Dispatchers.IO) {
                     val text = read()
-                    val parsed = parseM3u(text)
-                    if (parsed.isNotEmpty()) cache.writeText(text)
-                    parsed
+                    if (parseM3u(text).isEmpty()) error("Kanal bulunamadı")
+                    File(dir, name).writeText(text)
                 }
-                if (list.isEmpty()) error("Kanal bulunamadı")
-                channels = list
+                if (address != null) prefs.edit().putString("src_$name", address).apply()
+                refresh()
                 group = ALL
-                status = "${list.size} kanal yüklendi"
+                status = "${channels.size} kanal hazır"
             } catch (e: Exception) {
                 status = "Liste yüklenemedi: ${e.message}"
             }
         }
     }
 
+    fun playOther(url: String, label: String) {
+        attempt = OTHER_AGENTS.size
+        player.setMediaItem(MediaItem.fromUri(url))
+        player.prepare()
+        player.play()
+        status = label
+        guide = false
+        full = true
+    }
+
+    fun toggleRecord() {
+        val running = job
+        if (running != null) { running.cancel(); job = null; status = "Kayıt durduruldu"; return }
+        val c = current ?: return
+        val stamp = SimpleDateFormat("dd-MM_HH-mm", Locale.US).format(Date())
+        val file = File(records, c.name.replace(Regex("[^\\p{L}\\p{N} ]"), "") + " " + stamp + ".ts")
+        status = "Kayıt başladı"
+        job = scope.launch {
+            try { record(c.url, c.agent ?: AGENT, file); status = "Kayıt bitti" }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { status = "Kayıt hatası: ${e.message}" }
+            job = null
+        }
+    }
+
+    fun update() {
+        scope.launch {
+            status = "Listeler güncelleniyor…"
+            var failed = 0
+            withContext(Dispatchers.IO) {
+                files.forEach { f ->
+                    val address = prefs.getString("src_${f.name}", null) ?: return@forEach
+                    try {
+                        val text = download(address)
+                        if (parseM3u(text).isNotEmpty()) f.writeText(text) else failed++
+                    } catch (e: Exception) { failed++ }
+                }
+            }
+            refresh()
+            status = if (failed == 0) "Listeler güncellendi" else "$failed liste güncellenemedi"
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) load { context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() } }
+        if (uri != null) load(null) { context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() } }
     }
 
     LaunchedEffect(Unit) {
         if (cache.exists()) {
-            channels = withContext(Dispatchers.IO) { parseM3u(cache.readText()) }
-            channels.firstOrNull { it.url == prefs.getString("last", null) }?.let { play(it) }
+            val first = File(dir, "1.m3u")
+            if (cache.renameTo(first)) prefs.getString("playlist_url", null)?.let { prefs.edit().putString("src_1.m3u", it).apply() }
         }
+        refresh()
+        if (opts["auto"] == 0) channels.firstOrNull { it.url == prefs.getString("last", null) && !blocked(it) }?.let { play(it) }
+    }
+
+    LaunchedEffect(opts["sub"], opts["audio"], opts["quality"]) {
+        val height = listOf(Int.MAX_VALUE, 1080, 720, 480)[opts["quality"] ?: 0]
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, opts["sub"] == 0)
+            .setPreferredTextLanguage("tr")
+            .setPreferredAudioLanguage(listOf(null, "tr", "en")[opts["audio"] ?: 0])
+            .setMaxVideoSize(Int.MAX_VALUE, height)
+            .build()
+    }
+    LaunchedEffect(opts["sleep"]) {
+        val minutes = listOf(0, 30, 60, 90, 120)[opts["sleep"] ?: 0]
+        if (minutes > 0) { delay(minutes * 60_000L); activity.finish() }
     }
 
     DisposableEffect(player) {
@@ -197,7 +300,10 @@ private fun App(activity: MainActivity) {
         if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
         activity.onKey = { code ->
             when {
-                dialog -> false
+                intro -> true
+                dialog || guide || ask != null -> false
+                full && code == KeyEvent.KEYCODE_DPAD_LEFT -> { player.seekBack(); true }
+                full && code == KeyEvent.KEYCODE_DPAD_RIGHT -> { player.seekForward(); true }
                 code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_MEDIA_NEXT -> { zap(1); true }
                 code == KeyEvent.KEYCODE_CHANNEL_DOWN || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { zap(-1); true }
                 code == KeyEvent.KEYCODE_MENU -> { current?.let { toggleFavorite(it) }; true }
@@ -222,7 +328,11 @@ private fun App(activity: MainActivity) {
         Box(m.background(Color.Black)) {
             AndroidView(
                 factory = { PlayerView(it).apply { useController = false; keepScreenOn = true; isFocusable = false } },
-                update = { it.player = player },
+                update = {
+                    it.player = player
+                    it.resizeMode = listOf(AspectRatioFrameLayout.RESIZE_MODE_FIT, AspectRatioFrameLayout.RESIZE_MODE_FILL, AspectRatioFrameLayout.RESIZE_MODE_ZOOM)[opts["aspect"] ?: 0]
+                    it.subtitleView?.setFractionalTextSize(listOf(0.04f, 0.0533f, 0.075f)[opts["size"] ?: 1])
+                },
                 modifier = Modifier.fillMaxSize()
             )
             Box(Modifier.fillMaxSize().clickable { full = !full })
@@ -236,7 +346,7 @@ private fun App(activity: MainActivity) {
         }
     }
     val categories: LazyListScope.() -> Unit = {
-        items(groups) { g -> Item(group == g, { group = g }) { c -> Text(g, color = c, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+        items(groups) { g -> Item(group == g, { if (g in locked) { withPin { group = g } } else { group = g }; Unit }, onLong = { withPin { if (pin.isEmpty()) status = "Önce Ayarlar’dan PIN belirleyin" else { locked = if (g in locked) locked - g else locked + g; prefs.edit().putStringSet("locked", locked).apply() }; Unit } }) { c -> Text(if (g in locked) "🔒 $g" else g, color = c, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
     }
     val channelList: @Composable (Modifier) -> Unit = { m ->
         val start = visible.indexOf(current).coerceAtLeast(0)
@@ -250,7 +360,8 @@ private fun App(activity: MainActivity) {
         if (visible.isEmpty()) Box(m, contentAlignment = Alignment.Center) {
             Text(if (channels.isEmpty()) "Ayarlar’dan yayın listesi ekleyin" else "Bu bölümde kanal yok", color = Muted, fontSize = 13.sp)
         } else LazyColumn(m, state = state, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            itemsIndexed(visible) { i, ch ->
+            itemsIndexed(visible) { i, c0 ->
+                val ch = c0
                 val target = ch == current || (current !in visible && i == 0)
                 Item(ch == current, { if (ch == current) full = true else play(ch) },
                     Modifier.fillMaxWidth().then(if (target) Modifier.focusRequester(listFocus) else Modifier), { toggleFavorite(ch) }) { c ->
@@ -272,6 +383,15 @@ private fun App(activity: MainActivity) {
             Text(current?.name ?: "Kanal seçin", color = Color.White, fontSize = 22.sp, fontFamily = FontFamily.Serif, maxLines = 1)
             Text(current?.let { "${it.group}  •  Canlı yayın" } ?: status, color = Muted, fontSize = 12.sp, maxLines = 1)
             current?.let { ch ->
+                val time = SimpleDateFormat("HH:mm", tr)
+                epg[ch.tvgId]?.filter { it.stop > now.time }?.sortedBy { it.start }?.take(2)?.forEach {
+                    Text("${time.format(Date(it.start))}  ${it.title}", color = Color.White, fontSize = 12.sp, maxLines = 1)
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Item(false, { guide = true }) { c -> Text("Rehber", color = c, fontSize = 13.sp) }
+                    Item(job != null, { toggleRecord() }) { c -> Text(if (job != null) "■ Kaydı durdur" else "● Kaydet", color = c, fontSize = 13.sp) }
+                    Item(false, { play(ch) }) { c -> Text("Canlı", color = c, fontSize = 13.sp) }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Item(true, { full = true }) { c -> Text("Tam ekran", color = c, fontSize = 13.sp) }
                     Item(false, { toggleFavorite(ch) }) { c -> Text(if (ch.url in favorites) "Favoriden çıkar" else "Favorilere ekle", color = c, fontSize = 13.sp) }
@@ -282,9 +402,40 @@ private fun App(activity: MainActivity) {
     }
     fun select(tab: String) { section = tab; group = ALL; search = "" }
 
+    LaunchedEffect(intro) { player.volume = if (intro) 0f else 1f }
+
     MaterialTheme(colorScheme = darkColorScheme(primary = Gold, surface = Card, background = Bg)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
-            if (full) video(Modifier.fillMaxSize())
+            if (guide) GuideScreen(
+                current, epg[current?.tvgId].orEmpty(), records.listFiles().orEmpty().sortedByDescending { it.lastModified() },
+                onProgramme = { pr ->
+                    val c = current
+                    val url = c?.let { catchupUrl(it, pr) }
+                    if (url != null) playOther(url, "Geçmiş yayın: ${pr.title}") else status = "Bu kanal geçmiş yayını desteklemiyor"
+                },
+                onRecording = { playOther(it.toURI().toString(), it.name) },
+                status = status, onClose = { guide = false }
+            )
+            else if (dialog) SettingsScreen(
+                status, link, { link = it }, opts,
+                lists = files.map { it.name to (prefs.getString("src_${it.name}", null) ?: "Dosyadan eklendi") },
+                onAdd = { val a = link.trim(); if (a.startsWith("http")) { link = ""; load(a) { download(a) } } },
+                onFile = { picker.launch(arrayOf("*/*")) },
+                onDelete = { name -> File(dir, name).delete(); prefs.edit().remove("src_$name").apply(); scope.launch { refresh() } },
+                onUpdate = { update() },
+                onOption = { key, value -> opts[key] = value; prefs.edit().putInt(key, value).apply() },
+                onClose = { dialog = false },
+                epgLink = epgLink, onEpg = { epgLink = it },
+                onSaveEpg = { prefs.edit().putString("epg", epgLink.trim()).apply(); status = "Rehber yükleniyor…"; scope.launch { refresh() } },
+                pinSet = pin.isNotEmpty(),
+                onPinChange = {
+                    withPin {
+                        ask = "Yeni PIN" to { new -> pin = new; unlocked = false; ask = null; prefs.edit().putString("pin", new).apply(); status = "PIN kaydedildi" }
+                    }
+                },
+                onLockNow = { unlocked = false; player.stop(); current = null; group = ALL; status = "Kilitlendi" }
+            )
+            else if (full) video(Modifier.fillMaxSize())
             else Column(Modifier.background(Brush.linearGradient(listOf(Color(0xFF101830), Bg, Color(0xFF241D10)))).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -325,25 +476,9 @@ private fun App(activity: MainActivity) {
                 Text("Bu program MURAT CENGİZ tarafından yapılmıştır  •  2027", color = Gold, fontSize = 11.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
             }
         }
-        if (dialog) AlertDialog(
-            onDismissRequest = { dialog = false },
-            title = { Text("Yayın listesi") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(link, { link = it }, singleLine = true, label = { Text("M3U bağlantısı") })
-                    OutlinedButton({ dialog = false; picker.launch(arrayOf("*/*")) }) { Text("Dosyadan seç") }
-                }
-            },
-            confirmButton = {
-                Button({
-                    dialog = false
-                    val address = link.trim()
-                    prefs.edit().putString("playlist_url", address).apply()
-                    load { download(address) }
-                }) { Text("Yükle") }
-            }
-        )
     }
+    ask?.let { (title, action) -> PinDialog(title, { ask = null }, action) }
+    if (intro) Intro { intro = false }
 }
 
 private fun Modifier.panel() = clip(RoundedCornerShape(16.dp))
@@ -394,11 +529,13 @@ fun parseM3u(text: String): List<Channel> {
     var agent: String? = null
     var referer: String? = null
     var logo: String? = null
+    var info = ""
     for (raw in text.removePrefix("\uFEFF").lineSequence()) {
         val line = raw.trim()
         when {
             line.startsWith("#EXTINF", true) -> {
                 name = nameRegex.find(line)?.groupValues?.get(1)?.trim().orEmpty()
+                info = line
                 logo = logoRegex.find(line)?.groupValues?.get(1)
                 groupRegex.find(line)?.let { group = it.groupValues[1] } ?: run { group = "" }
             }
@@ -410,8 +547,8 @@ fun parseM3u(text: String): List<Channel> {
                     if (it.startsWith("User-Agent=", true)) agent = it.substringAfter('=')
                     if (it.startsWith("Referer=", true)) referer = it.substringAfter('=')
                 }
-                result.add(Channel(name.ifBlank { "Kanal ${result.size + 1}" }, line.substringBefore('|'), group.ifBlank { "Diğer" }, logo, agent, referer))
-                name = ""; group = ""; agent = null; referer = null; logo = null
+                result.add(Channel(name.ifBlank { "Kanal ${result.size + 1}" }, line.substringBefore('|'), group.ifBlank { "Diğer" }, logo, agent, referer, attr(info, "tvg-id").lowercase(java.util.Locale.ROOT), attr(info, "catchup"), attr(info, "catchup-source"), attr(info, "catchup-days").toIntOrNull() ?: attr(info, "timeshift").toIntOrNull() ?: 0))
+                name = ""; group = ""; agent = null; referer = null; logo = null; info = ""
             }
         }
     }
@@ -427,4 +564,79 @@ private fun inSection(group: String, section: String): Boolean {
         else -> return true
     }
     return words.any { group.contains(it, true) }
+}
+
+class Option(val key: String, val title: String, val values: List<String>, val initial: Int = 0)
+
+private val OPTIONS = listOf(
+    Option("aspect", "Görüntü boyutu", listOf("Orijinal oran", "Ekrana yay", "Yakınlaştır")),
+    Option("quality", "En yüksek kalite", listOf("Otomatik", "1080p", "720p", "480p")),
+    Option("sub", "Altyazı", listOf("Kapalı", "Açık")),
+    Option("size", "Altyazı boyutu", listOf("Küçük", "Orta", "Büyük"), 1),
+    Option("audio", "Ses dili", listOf("Otomatik", "Türkçe", "İngilizce")),
+    Option("auto", "Açılışta son kanal", listOf("Açık", "Kapalı")),
+    Option("sleep", "Uyku zamanlayıcısı", listOf("Kapalı", "30 dk", "60 dk", "90 dk", "120 dk"))
+)
+
+@Composable
+private fun SettingsScreen(
+    status: String, link: String, onLink: (String) -> Unit, opts: Map<String, Int>, lists: List<Pair<String, String>>,
+    onAdd: () -> Unit, onFile: () -> Unit, onDelete: (String) -> Unit, onUpdate: () -> Unit,
+    onOption: (String, Int) -> Unit, onClose: () -> Unit,
+    epgLink: String, onEpg: (String) -> Unit, onSaveEpg: () -> Unit, pinSet: Boolean, onPinChange: () -> Unit, onLockNow: () -> Unit
+) {
+    BackHandler { onClose() }
+    val wide = Modifier.fillMaxWidth()
+    LazyColumn(Modifier.safeDrawingPadding().fillMaxSize().padding(horizontal = 40.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { Item(true, onClose) { c -> Text("‹  Geri", color = c) } }
+        item { Text("Yayın listeleri", color = Gold, fontSize = 20.sp, fontFamily = FontFamily.Serif) }
+        item { OutlinedTextField(link, onLink, wide, singleLine = true, label = { Text("M3U bağlantısı") }) }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Item(true, onAdd) { c -> Text("＋ Listeyi ekle", color = c) }
+                Item(false, onFile) { c -> Text("Dosyadan ekle", color = c) }
+                Item(false, onUpdate) { c -> Text("Güncelle", color = c) }
+            }
+        }
+        item { Text(status, color = Muted, fontSize = 12.sp) }
+        itemsIndexed(lists) { i, list ->
+            var sure by remember(list.first) { mutableStateOf(false) }
+            Item(false, { if (sure) onDelete(list.first) else sure = true }, wide) { c ->
+                Text(if (sure) "Silmek için tekrar OK’a bas" else "Liste ${i + 1}: ${list.second}   ✕", color = c, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        item { Text("Görüntü, ses ve altyazı", color = Gold, fontSize = 20.sp, fontFamily = FontFamily.Serif) }
+        item { OutlinedTextField(epgLink, onEpg, wide, singleLine = true, label = { Text("TV rehberi (XMLTV) bağlantısı") }) }
+        item { Item(false, onSaveEpg, wide) { c -> Text("Rehberi kaydet ve yükle", color = c) } }
+        item { Item(false, onPinChange, wide) { c -> Text(if (pinSet) "Ebeveyn PIN’ini değiştir" else "Ebeveyn PIN’i belirle", color = c) } }
+        item { Item(false, onLockNow, wide) { c -> Text("Şimdi kilitle (kategori kilidi: listede OK’a basılı tut)", color = c) } }
+        items(OPTIONS) { o ->
+            val v = opts[o.key] ?: o.initial
+            Item(false, { onOption(o.key, (v + 1) % o.values.size) }, wide) { c -> Text("${o.title}:  ${o.values[v]}", color = c) }
+        }
+    }
+}
+
+private fun attr(line: String, key: String) = Regex("(?:^|\\s)$key=\"([^\"]*)\"", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1).orEmpty()
+
+@Composable
+private fun GuideScreen(
+    channel: Channel?, programmes: List<Programme>, recordings: List<File>,
+    onProgramme: (Programme) -> Unit, onRecording: (File) -> Unit, status: String, onClose: () -> Unit
+) {
+    BackHandler { onClose() }
+    val time = SimpleDateFormat("d MMM HH:mm", Locale("tr", "TR"))
+    val now = System.currentTimeMillis()
+    val wide = Modifier.fillMaxWidth()
+    val sorted = programmes.sortedBy { it.start }
+    val state = rememberLazyListState((sorted.indexOfFirst { it.stop > now }).coerceAtLeast(0))
+    LazyColumn(Modifier.safeDrawingPadding().fillMaxSize().padding(horizontal = 40.dp, vertical = 16.dp), state = state, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(sorted) { p ->
+            Item(now in p.start until p.stop, { if (p.start < now) onProgramme(p) }, wide) { c -> Text("${time.format(Date(p.start))}   ${p.title}", color = c, maxLines = 1) }
+        }
+        item { Text(if (sorted.isEmpty()) "${channel?.name.orEmpty()}: rehber bilgisi yok" else status, color = Muted, fontSize = 13.sp) }
+        item { Text("Kayıtlarım", color = Gold, fontSize = 20.sp) }
+        items(recordings) { f -> Item(false, { onRecording(f) }, wide) { c -> Text("${f.name}  (${f.length() / 1_000_000} MB)", color = c) } }
+        item { Item(false, onClose) { c -> Text("‹  Geri", color = c) } }
+    }
 }

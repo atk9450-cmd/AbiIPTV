@@ -20,8 +20,8 @@ android {
         applicationId = "com.murat.abiiptv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 7
-        versionName = "7.0.0"
+        versionCode = 10
+        versionName = "10.0.0"
     }
 }
 
