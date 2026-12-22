@@ -38,6 +38,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.*
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -58,6 +59,7 @@ private val Card = Color(0xFF161B2B)
 private val Gold = Color(0xFFE2BE70)
 private val Muted = Color(0xFF8A91A0)
 private const val AGENT = "VLC/3.0.20 LibVLC/3.0.20"
+private val OTHER_AGENTS = listOf("IPTVSmartersPlayer", "okhttp/4.12.0", "Lavf/60.16.100", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
 private const val ALL = "Tümü"
 private const val FAV = "★ Favoriler"
 
@@ -97,7 +99,7 @@ private fun App(activity: MainActivity) {
     var full by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf(false) }
     var section by remember { mutableStateOf("tv") }
-    var retried by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
 
     val groups = remember(channels, section) { listOf(ALL, FAV) + channels.map { it.group }.filter { inSection(it, section) }.distinct() }
     val visible = remember(channels, group, search, favorites, section) {
@@ -110,7 +112,8 @@ private fun App(activity: MainActivity) {
 
     fun play(c: Channel) {
         current = c
-        retried = false
+        attempt = 0
+        player.stop()
         status = c.name
         prefs.edit().putString("last", c.url).apply()
         http.setUserAgent(c.agent ?: AGENT)
@@ -166,12 +169,17 @@ private fun App(activity: MainActivity) {
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                val c = current
-                if (!retried && c != null) {
-                    retried = true
-                    player.setMediaItem(MediaItem.Builder().setUri(c.url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
+                val c = current ?: return
+                val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                if (attempt < OTHER_AGENTS.size) {
+                    http.setUserAgent(OTHER_AGENTS[attempt])
+                    attempt++
+                    status = "Tekrar deneniyor ($attempt/${OTHER_AGENTS.size})…"
+                    val item = MediaItem.Builder().setUri(c.url)
+                    if (code == null) item.setMimeType(MimeTypes.APPLICATION_M3U8)
+                    player.setMediaItem(item.build())
                     player.prepare()
-                } else status = "Yayın açılamadı (${error.errorCodeName})"
+                } else status = "Yayın açılamadı: " + (code?.let { "HTTP $it" } ?: error.errorCodeName)
             }
         }
         player.addListener(listener)
