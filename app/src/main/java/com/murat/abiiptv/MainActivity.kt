@@ -1,6 +1,8 @@
 package com.murat.abiiptv
 
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.widget.Toast
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -87,11 +89,14 @@ private fun App(activity: MainActivity) {
     var status by remember { mutableStateOf("") }
     var full by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf(false) }
+    var screen by remember { mutableStateOf("home") }
+    var section by remember { mutableStateOf("tv") }
     var retried by remember { mutableStateOf(false) }
 
-    val groups = remember(channels) { listOf(ALL, FAV) + channels.map { it.group }.distinct() }
-    val visible = remember(channels, group, search, favorites) {
+    val groups = remember(channels, section) { listOf(ALL, FAV) + channels.map { it.group }.filter { inSection(it, section) }.distinct() }
+    val visible = remember(channels, group, search, favorites, section) {
         channels.filter {
+            inSection(it.group, section) &&
             (group == ALL || (group == FAV && it.url in favorites) || it.group == group) &&
                 (search.isBlank() || it.name.contains(search, true))
         }
@@ -148,7 +153,7 @@ private fun App(activity: MainActivity) {
     LaunchedEffect(Unit) {
         if (cache.exists()) {
             channels = withContext(Dispatchers.IO) { parseM3u(cache.readText()) }
-            channels.firstOrNull { it.url == prefs.getString("last", null) }?.let { play(it) }
+            channels.firstOrNull { it.url == prefs.getString("last", null) }?.let { play(it); if (screen == "home") player.pause() }
         }
     }
 
@@ -166,7 +171,7 @@ private fun App(activity: MainActivity) {
         player.addListener(listener)
         val observer = androidx.lifecycle.LifecycleEventObserver { _, e ->
             if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) player.pause()
-            if (e == androidx.lifecycle.Lifecycle.Event.ON_START) player.play()
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_START && screen != "home") player.play()
         }
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer); player.release() }
@@ -174,11 +179,11 @@ private fun App(activity: MainActivity) {
 
     SideEffect {
         val bars = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
-        WindowCompat.setDecorFitsSystemWindows(activity.window, !full)
-        if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+        WindowCompat.setDecorFitsSystemWindows(activity.window, !full && screen != "home")
+        if (full || screen == "home") bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
         activity.onKey = { code ->
             when {
-                dialog -> false
+                dialog || screen == "home" -> false
                 code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_MEDIA_NEXT -> { zap(1); true }
                 code == KeyEvent.KEYCODE_CHANNEL_DOWN || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { zap(-1); true }
                 code == KeyEvent.KEYCODE_MENU -> { current?.let { toggleFavorite(it) }; true }
@@ -189,7 +194,29 @@ private fun App(activity: MainActivity) {
             }
         }
     }
-    BackHandler(full) { full = false }
+    BackHandler(screen != "home") {
+        if (full) full = false else { screen = "home"; player.pause() }
+    }
+    LaunchedEffect(screen) {
+        activity.requestedOrientation = if (screen == "home") ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    fun open(target: String) {
+        when (target) {
+            "m3u", "ayar" -> dialog = true
+            "epg" -> Toast.makeText(context, "TV rehberi henüz hazır değil", Toast.LENGTH_SHORT).show()
+            "oyun" -> Toast.makeText(context, "Oyunlar henüz hazır değil", Toast.LENGTH_SHORT).show()
+            "cikis" -> activity.finish()
+            else -> {
+                section = target
+                group = if (target == "fav") FAV else ALL
+                search = ""
+                screen = "tv"
+                player.play()
+            }
+        }
+    }
 
     val video: @Composable (Modifier) -> Unit = { m ->
         Box(m.background(Color.Black)) {
@@ -219,7 +246,8 @@ private fun App(activity: MainActivity) {
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Blue, surface = Card, background = Bg)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
-            if (full) video(Modifier.fillMaxSize())
+            if (screen == "home") Home(status) { open(it) }
+            else if (full) video(Modifier.fillMaxSize())
             else Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF12244A), Bg))).safeDrawingPadding().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("ABİ İPTV", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black,
@@ -321,4 +349,15 @@ fun parseM3u(text: String): List<Channel> {
         }
     }
     return result
+}
+
+private fun inSection(group: String, section: String): Boolean {
+    val words = when (section) {
+        "film", "sinema" -> listOf("film", "movie", "sinema", "vod")
+        "dizi" -> listOf("dizi", "series")
+        "spor" -> listOf("spor", "sport")
+        "muzik" -> listOf("müzik", "muzik", "music")
+        else -> return true
+    }
+    return words.any { group.contains(it, true) }
 }
