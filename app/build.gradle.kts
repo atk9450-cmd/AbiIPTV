@@ -11,18 +11,24 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    signingConfigs {
+        getByName("debug") { storeFile = file("abi.keystore"); storePassword = "android"; keyAlias = "androiddebugkey"; keyPassword = "android" }
+    }
     namespace = "com.murat.abiiptv"
     compileSdk = 35
     defaultConfig {
         applicationId = "com.murat.abiiptv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "3.0.0"
     }
 }
 
 dependencies {
+    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.5.1")
+    implementation("androidx.media3:media3-datasource-rtmp:1.5.1")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation(platform("androidx.compose:compose-bom:2025.01.00"))

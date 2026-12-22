@@ -1,8 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
-    <application android:theme="@style/AppTheme" android:label="ABİ IPTV" android:usesCleartextTraffic="true" android:supportsRtl="true">
-        <activity android:name=".MainActivity" android:screenOrientation="unspecified" android:exported="true">
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <application android:icon="@drawable/ic_launcher" android:banner="@drawable/banner" android:theme="@style/AppTheme" android:label="ABİ İPTV" android:usesCleartextTraffic="true" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:screenOrientation="unspecified" android:exported="true" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
