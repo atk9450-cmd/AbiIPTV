@@ -43,12 +43,19 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import java.io.File
+import java.util.Locale
+import java.util.Date
+import java.text.SimpleDateFormat
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.foundation.lazy.LazyListScope
 import java.net.HttpURLConnection
 import java.net.URL
 
-private val Bg = Color(0xFF0B0D12)
-private val Card = Color(0xFF151922)
-private val Blue = Color(0xFF2F7BFF)
+private val Bg = Color(0xFF05060A)
+private val Card = Color(0xFF161B2B)
+private val Gold = Color(0xFFE2BE70)
 private val Muted = Color(0xFF8A91A0)
 private const val AGENT = "VLC/3.0.20 LibVLC/3.0.20"
 private const val ALL = "Tümü"
@@ -195,6 +202,14 @@ private fun App(activity: MainActivity) {
     }
     BackHandler(full) { full = false }
 
+    var searching by remember { mutableStateOf(false) }
+    var banner by remember { mutableStateOf(false) }
+    var now by remember { mutableStateOf(Date()) }
+    LaunchedEffect(Unit) { while (true) { now = Date(); delay(1000) } }
+    LaunchedEffect(current, full) { banner = true; delay(3500); banner = false }
+    val listFocus = remember { FocusRequester() }
+    val tr = Locale("tr", "TR")
+
     val video: @Composable (Modifier) -> Unit = { m ->
         Box(m.background(Color.Black)) {
             AndroidView(
@@ -203,70 +218,103 @@ private fun App(activity: MainActivity) {
                 modifier = Modifier.fillMaxSize()
             )
             Box(Modifier.fillMaxSize().clickable { full = !full })
+            val ch = current
+            if (full && banner && ch != null) {
+                Column(Modifier.align(Alignment.BottomStart).padding(32.dp).panel().padding(horizontal = 24.dp, vertical = 14.dp)) {
+                    Text("${visible.indexOf(ch) + 1}  •  ${ch.name}", color = Color.White, fontSize = 24.sp, fontFamily = FontFamily.Serif)
+                    Text(status, color = Gold, fontSize = 13.sp)
+                }
+            }
         }
     }
-    val tabs = listOf("tv" to "Canlı TV", "film" to "Filmler", "dizi" to "Diziler", "spor" to "Spor")
-    val categories: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-        items(groups) { g -> Item(group == g, { group = g }) { c -> Text(g, color = c, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+    val categories: LazyListScope.() -> Unit = {
+        items(groups) { g -> Item(group == g, { group = g }) { c -> Text(g, color = c, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
     }
     val channelList: @Composable (Modifier) -> Unit = { m ->
-        val state = rememberLazyListState()
-        LaunchedEffect(group, search, section) { state.scrollToItem(0) }
+        val start = visible.indexOf(current).coerceAtLeast(0)
+        val state = rememberLazyListState(start)
+        LaunchedEffect(current, visible) {
+            val i = visible.indexOf(current).coerceAtLeast(0)
+            if (visible.isNotEmpty() && state.layoutInfo.visibleItemsInfo.none { it.index == i }) state.scrollToItem(i)
+            delay(150)
+            if (!searching && !dialog) runCatching { listFocus.requestFocus() }
+        }
         if (visible.isEmpty()) Box(m, contentAlignment = Alignment.Center) {
-            Text(if (channels.isEmpty()) "Başlamak için yayın listesi ekleyin" else "Bu bölümde kanal yok", color = Muted, fontSize = 13.sp)
-        } else LazyColumn(m, state = state, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(if (channels.isEmpty()) "Ayarlar’dan yayın listesi ekleyin" else "Bu bölümde kanal yok", color = Muted, fontSize = 13.sp)
+        } else LazyColumn(m, state = state, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             itemsIndexed(visible) { i, ch ->
-                Item(ch == current, { if (ch == current) full = true else play(ch) }, Modifier.fillMaxWidth(), { toggleFavorite(ch) }) { c ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("${i + 1}", color = Muted, fontSize = 11.sp, modifier = Modifier.width(34.dp))
-                        Box(Modifier.size(46.dp, 32.dp), contentAlignment = Alignment.Center) {
-                            Text(ch.name.take(2).uppercase(), color = Muted, fontSize = 11.sp)
+                val target = ch == current || (current !in visible && i == 0)
+                Item(ch == current, { if (ch == current) full = true else play(ch) },
+                    Modifier.fillMaxWidth().then(if (target) Modifier.focusRequester(listFocus) else Modifier), { toggleFavorite(ch) }) { c ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("${i + 1}", color = c, fontSize = 12.sp, modifier = Modifier.width(30.dp))
+                        Box(Modifier.size(44.dp, 30.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xFF232A40)), contentAlignment = Alignment.Center) {
+                            Text(ch.name.take(2).uppercase(), color = Gold, fontSize = 11.sp)
                             AsyncImage(ch.logo, null, Modifier.fillMaxSize())
                         }
-                        Text(ch.name, color = c, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        if (ch.url in favorites) Text("★", color = Blue)
+                        Text(ch.name, color = c, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (ch.url in favorites) Text("★", color = c)
                     }
                 }
             }
         }
     }
-    val info: @Composable () -> Unit = {
-        current?.let { ch ->
-            Text(ch.name, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text(ch.group, color = Muted, fontSize = 12.sp, maxLines = 1)
-            Item(false, { toggleFavorite(ch) }) { c -> Text(if (ch.url in favorites) "Favorilerden çıkar" else "Favorilere ekle", color = c, fontSize = 13.sp) }
+    val info: @Composable (Modifier) -> Unit = { m ->
+        Column(m.panel().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(current?.name ?: "Kanal seçin", color = Color.White, fontSize = 22.sp, fontFamily = FontFamily.Serif, maxLines = 1)
+            Text(current?.let { "${it.group}  •  Canlı yayın" } ?: status, color = Muted, fontSize = 12.sp, maxLines = 1)
+            current?.let { ch ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Item(true, { full = true }) { c -> Text("Tam ekran", color = c, fontSize = 13.sp) }
+                    Item(false, { toggleFavorite(ch) }) { c -> Text(if (ch.url in favorites) "Favoriden çıkar" else "Favorilere ekle", color = c, fontSize = 13.sp) }
+                }
+                Text(status, color = Muted, fontSize = 11.sp, maxLines = 1)
+            }
         }
-        Text(status, color = Muted, fontSize = 11.sp, maxLines = 2)
     }
     fun select(tab: String) { section = tab; group = ALL; search = "" }
 
-    MaterialTheme(colorScheme = darkColorScheme(primary = Blue, surface = Card, background = Bg)) {
+    MaterialTheme(colorScheme = darkColorScheme(primary = Gold, surface = Card, background = Bg)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
             if (full) video(Modifier.fillMaxSize())
-            else Column(Modifier.safeDrawingPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("ABİ", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
-                    Text("İPTV", color = Blue, fontSize = 20.sp, fontWeight = FontWeight.Light, modifier = Modifier.padding(start = 2.dp, end = 20.dp))
-                    tabs.forEach { (key, label) -> Item(section == key, { select(key) }) { c -> Text(label, color = c, fontSize = 13.sp) } }
-                    Item(section == "fav", { select("fav"); group = FAV }) { c -> Text("Favoriler", color = c, fontSize = 13.sp) }
-                    Item(false, { dialog = true }) { c -> Text("Liste ekle", color = c, fontSize = 13.sp) }
+            else Column(Modifier.background(Brush.linearGradient(listOf(Color(0xFF101830), Bg, Color(0xFF241D10)))).safeDrawingPadding().padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Row {
+                            Text("ABİ ", color = Color.White, fontSize = 24.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+                            Text("İPTV", color = Gold, fontSize = 24.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+                        }
+                        Text("PREMIUM", color = Gold, fontSize = 9.sp, letterSpacing = 5.sp)
+                    }
+                    Row(Modifier.weight(1f).padding(horizontal = 16.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("tv" to "Canlı TV", "film" to "Filmler", "dizi" to "Diziler", "spor" to "Spor", "fav" to "Favoriler").forEach { (key, label) ->
+                            Item(section == key, { select(key); if (key == "fav") group = FAV }) { c -> Text(label, color = c, fontSize = 14.sp) }
+                        }
+                        Item(searching, { searching = !searching; search = "" }) { c -> Text("Ara", color = c, fontSize = 14.sp) }
+                        Item(false, { dialog = true }) { c -> Text("Ayarlar", color = c, fontSize = 14.sp) }
+                    }
+                    if (wide) Column(horizontalAlignment = Alignment.End) {
+                        Text(SimpleDateFormat("HH:mm", tr).format(now), color = Color.White, fontSize = 22.sp, fontFamily = FontFamily.Serif)
+                        Text(SimpleDateFormat("d MMMM yyyy EEEE", tr).format(now), color = Muted, fontSize = 11.sp)
+                    }
                 }
-                OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Kanal ara", color = Muted) })
-                if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                if (searching) OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Kanal ara", color = Muted) })
+                if (wide) {
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        LazyColumn(Modifier.weight(0.8f), verticalArrangement = Arrangement.spacedBy(2.dp), content = categories)
-                        channelList(Modifier.weight(1.4f).fillMaxHeight())
-                        Column(Modifier.weight(1.5f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            video(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                            info()
+                        LazyColumn(Modifier.weight(0.75f).fillMaxHeight().panel().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp), content = categories)
+                        channelList(Modifier.weight(1.25f).fillMaxHeight().panel().padding(8.dp))
+                        Column(Modifier.weight(1.75f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            video(Modifier.fillMaxWidth().aspectRatio(16f / 9f).border(1.dp, Gold, RoundedCornerShape(14.dp)).padding(3.dp))
+                            info(Modifier.fillMaxWidth().weight(1f))
                         }
                     }
                 } else {
                     video(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), content = categories)
                     channelList(Modifier.weight(1f).fillMaxWidth())
-                    Text(status, color = Muted, fontSize = 11.sp, maxLines = 1)
                 }
+                Text("Bu program MURAT CENGİZ tarafından yapılmıştır  •  2027", color = Gold, fontSize = 11.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
             }
         }
         if (dialog) AlertDialog(
@@ -290,16 +338,27 @@ private fun App(activity: MainActivity) {
     }
 }
 
+private fun Modifier.panel() = clip(RoundedCornerShape(16.dp))
+    .background(Brush.verticalGradient(listOf(Color(0xF0181E30), Color(0xF00C0F19))))
+    .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(16.dp))
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Item(selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, onLong: (() -> Unit)? = null, content: @Composable (Color) -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    Box(modifier.clip(RoundedCornerShape(6.dp))
-        .background(if (focused) Color.White else if (selected) Card else Color.Transparent)
+    val shape = RoundedCornerShape(12.dp)
+    val fill = when {
+        focused -> Brush.verticalGradient(listOf(Color(0xFFF2D692), Color(0xFFBE9242)))
+        selected -> Brush.verticalGradient(listOf(Color(0xFF3E341F), Color(0xFF261F13)))
+        else -> Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+    }
+    Box(modifier.clip(shape)
+        .background(fill)
+        .border(1.dp, if (selected) Gold else Color.Transparent, shape)
         .onFocusChanged { focused = it.isFocused }
         .combinedClickable(onLongClick = onLong, onClick = onClick)
-        .padding(horizontal = 12.dp, vertical = 9.dp)) {
-        content(if (focused) Bg else if (selected) Blue else Color(0xFFE6E8EE))
+        .padding(horizontal = 12.dp, vertical = 8.dp)) {
+        content(if (focused) Color(0xFF181208) else if (selected) Gold else Color(0xFFE6E4DE))
     }
 }
 
