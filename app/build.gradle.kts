@@ -20,12 +20,13 @@ android {
         applicationId = "com.murat.abiiptv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 4
-        versionName = "4.0.0"
+        versionCode = 5
+        versionName = "5.0.0"
     }
 }
 
 dependencies {
+    implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     implementation("androidx.media3:media3-exoplayer-rtsp:1.5.1")
     implementation("androidx.media3:media3-datasource-rtmp:1.5.1")

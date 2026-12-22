@@ -1,8 +1,6 @@
 package com.murat.abiiptv
 
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.widget.Toast
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -15,6 +13,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import coil.compose.AsyncImage
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -46,15 +46,15 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-private val Bg = Color(0xFF060A14)
-private val Card = Color(0xFF111A2E)
+private val Bg = Color(0xFF0B0D12)
+private val Card = Color(0xFF151922)
 private val Blue = Color(0xFF2F7BFF)
-private val Muted = Color(0xFF93A1BD)
+private val Muted = Color(0xFF8A91A0)
 private const val AGENT = "VLC/3.0.20 LibVLC/3.0.20"
 private const val ALL = "Tümü"
 private const val FAV = "★ Favoriler"
 
-data class Channel(val name: String, val url: String, val group: String, val agent: String?, val referer: String?)
+data class Channel(val name: String, val url: String, val group: String, val logo: String?, val agent: String?, val referer: String?)
 
 class MainActivity : ComponentActivity() {
     var onKey: (Int) -> Boolean = { false }
@@ -89,7 +89,6 @@ private fun App(activity: MainActivity) {
     var status by remember { mutableStateOf("") }
     var full by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf(false) }
-    var screen by remember { mutableStateOf("home") }
     var section by remember { mutableStateOf("tv") }
     var retried by remember { mutableStateOf(false) }
 
@@ -153,7 +152,7 @@ private fun App(activity: MainActivity) {
     LaunchedEffect(Unit) {
         if (cache.exists()) {
             channels = withContext(Dispatchers.IO) { parseM3u(cache.readText()) }
-            channels.firstOrNull { it.url == prefs.getString("last", null) }?.let { play(it); if (screen == "home") player.pause() }
+            channels.firstOrNull { it.url == prefs.getString("last", null) }?.let { play(it) }
         }
     }
 
@@ -171,7 +170,7 @@ private fun App(activity: MainActivity) {
         player.addListener(listener)
         val observer = androidx.lifecycle.LifecycleEventObserver { _, e ->
             if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) player.pause()
-            if (e == androidx.lifecycle.Lifecycle.Event.ON_START && screen != "home") player.play()
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_START) player.play()
         }
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer); player.release() }
@@ -179,11 +178,11 @@ private fun App(activity: MainActivity) {
 
     SideEffect {
         val bars = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
-        WindowCompat.setDecorFitsSystemWindows(activity.window, !full && screen != "home")
-        if (full || screen == "home") bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+        WindowCompat.setDecorFitsSystemWindows(activity.window, !full)
+        if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
         activity.onKey = { code ->
             when {
-                dialog || screen == "home" -> false
+                dialog -> false
                 code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_MEDIA_NEXT -> { zap(1); true }
                 code == KeyEvent.KEYCODE_CHANNEL_DOWN || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { zap(-1); true }
                 code == KeyEvent.KEYCODE_MENU -> { current?.let { toggleFavorite(it) }; true }
@@ -194,29 +193,7 @@ private fun App(activity: MainActivity) {
             }
         }
     }
-    BackHandler(screen != "home") {
-        if (full) full = false else { screen = "home"; player.pause() }
-    }
-    LaunchedEffect(screen) {
-        activity.requestedOrientation = if (screen == "home") ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-    }
-
-    fun open(target: String) {
-        when (target) {
-            "m3u", "ayar" -> dialog = true
-            "epg" -> Toast.makeText(context, "TV rehberi henüz hazır değil", Toast.LENGTH_SHORT).show()
-            "oyun" -> Toast.makeText(context, "Oyunlar henüz hazır değil", Toast.LENGTH_SHORT).show()
-            "cikis" -> activity.finish()
-            else -> {
-                section = target
-                group = if (target == "fav") FAV else ALL
-                search = ""
-                screen = "tv"
-                player.play()
-            }
-        }
-    }
+    BackHandler(full) { full = false }
 
     val video: @Composable (Modifier) -> Unit = { m ->
         Box(m.background(Color.Black)) {
@@ -226,46 +203,69 @@ private fun App(activity: MainActivity) {
                 modifier = Modifier.fillMaxSize()
             )
             Box(Modifier.fillMaxSize().clickable { full = !full })
-            Text(status, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.BottomStart).padding(10.dp).background(Color(0x99000000)).padding(6.dp))
         }
     }
-    val categories: LazyListContent = {
-        items(groups) { g -> Item(g, group == g, onClick = { group = g }) }
+    val tabs = listOf("tv" to "Canlı TV", "film" to "Filmler", "dizi" to "Diziler", "spor" to "Spor")
+    val categories: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
+        items(groups) { g -> Item(group == g, { group = g }) { c -> Text(g, color = c, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
     }
     val channelList: @Composable (Modifier) -> Unit = { m ->
         val state = rememberLazyListState()
-        LaunchedEffect(group, search) { state.scrollToItem(0) }
-        LazyColumn(m, state = state, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(visible) { c ->
-                Item((if (c.url in favorites) "★ " else "") + c.name, c == current, Modifier.fillMaxWidth(),
-                    onLong = { toggleFavorite(c) },
-                    onClick = { if (c == current) full = true else play(c) })
+        LaunchedEffect(group, search, section) { state.scrollToItem(0) }
+        if (visible.isEmpty()) Box(m, contentAlignment = Alignment.Center) {
+            Text(if (channels.isEmpty()) "Başlamak için yayın listesi ekleyin" else "Bu bölümde kanal yok", color = Muted, fontSize = 13.sp)
+        } else LazyColumn(m, state = state, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            itemsIndexed(visible) { i, ch ->
+                Item(ch == current, { if (ch == current) full = true else play(ch) }, Modifier.fillMaxWidth(), { toggleFavorite(ch) }) { c ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("${i + 1}", color = Muted, fontSize = 11.sp, modifier = Modifier.width(34.dp))
+                        Box(Modifier.size(46.dp, 32.dp), contentAlignment = Alignment.Center) {
+                            Text(ch.name.take(2).uppercase(), color = Muted, fontSize = 11.sp)
+                            AsyncImage(ch.logo, null, Modifier.fillMaxSize())
+                        }
+                        Text(ch.name, color = c, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (ch.url in favorites) Text("★", color = Blue)
+                    }
+                }
             }
         }
     }
+    val info: @Composable () -> Unit = {
+        current?.let { ch ->
+            Text(ch.name, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(ch.group, color = Muted, fontSize = 12.sp, maxLines = 1)
+            Item(false, { toggleFavorite(ch) }) { c -> Text(if (ch.url in favorites) "Favorilerden çıkar" else "Favorilere ekle", color = c, fontSize = 13.sp) }
+        }
+        Text(status, color = Muted, fontSize = 11.sp, maxLines = 2)
+    }
+    fun select(tab: String) { section = tab; group = ALL; search = "" }
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Blue, surface = Card, background = Bg)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
-            if (screen == "home") Home(status) { open(it) }
-            else if (full) video(Modifier.fillMaxSize())
-            else Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF12244A), Bg))).safeDrawingPadding().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("ABİ İPTV", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black,
-                        modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(Blue).padding(horizontal = 14.dp, vertical = 6.dp))
-                    Text("${visible.size} kanal", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Item("＋ Liste", false, onClick = { dialog = true })
+            if (full) video(Modifier.fillMaxSize())
+            else Column(Modifier.safeDrawingPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("ABİ", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
+                    Text("İPTV", color = Blue, fontSize = 20.sp, fontWeight = FontWeight.Light, modifier = Modifier.padding(start = 2.dp, end = 20.dp))
+                    tabs.forEach { (key, label) -> Item(section == key, { select(key) }) { c -> Text(label, color = c, fontSize = 13.sp) } }
+                    Item(section == "fav", { select("fav"); group = FAV }) { c -> Text("Favoriler", color = c, fontSize = 13.sp) }
+                    Item(false, { dialog = true }) { c -> Text("Liste ekle", color = c, fontSize = 13.sp) }
                 }
-                OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Kanal ara") })
+                OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Kanal ara", color = Muted) })
                 if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LazyColumn(Modifier.weight(0.8f), verticalArrangement = Arrangement.spacedBy(6.dp), content = categories)
-                        channelList(Modifier.weight(1.2f).fillMaxHeight())
-                        video(Modifier.weight(1.8f).aspectRatio(16f / 9f))
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyColumn(Modifier.weight(0.8f), verticalArrangement = Arrangement.spacedBy(2.dp), content = categories)
+                        channelList(Modifier.weight(1.4f).fillMaxHeight())
+                        Column(Modifier.weight(1.5f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            video(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                            info()
+                        }
                     }
                 } else {
                     video(Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), content = categories)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), content = categories)
                     channelList(Modifier.weight(1f).fillMaxWidth())
+                    Text(status, color = Muted, fontSize = 11.sp, maxLines = 1)
                 }
             }
         }
@@ -290,20 +290,17 @@ private fun App(activity: MainActivity) {
     }
 }
 
-private typealias LazyListContent = androidx.compose.foundation.lazy.LazyListScope.() -> Unit
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Item(text: String, selected: Boolean, modifier: Modifier = Modifier, onLong: (() -> Unit)? = null, onClick: () -> Unit) {
+private fun Item(selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, onLong: (() -> Unit)? = null, content: @Composable (Color) -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    Text(text, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Normal,
-        modifier = modifier.clip(RoundedCornerShape(12.dp))
-            .background(if (selected) Blue else Card)
-            .border(3.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(12.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .combinedClickable(onLongClick = onLong, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp))
+    Box(modifier.clip(RoundedCornerShape(6.dp))
+        .background(if (focused) Color.White else if (selected) Card else Color.Transparent)
+        .onFocusChanged { focused = it.isFocused }
+        .combinedClickable(onLongClick = onLong, onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 9.dp)) {
+        content(if (focused) Bg else if (selected) Blue else Color(0xFFE6E8EE))
+    }
 }
 
 private fun download(address: String): String {
@@ -320,6 +317,7 @@ private fun download(address: String): String {
 }
 
 private val groupRegex = Regex("group-title=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+private val logoRegex = Regex("tvg-logo=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
 private val nameRegex = Regex(",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)(.*)$")
 
 fun parseM3u(text: String): List<Channel> {
@@ -328,11 +326,13 @@ fun parseM3u(text: String): List<Channel> {
     var group = ""
     var agent: String? = null
     var referer: String? = null
+    var logo: String? = null
     for (raw in text.removePrefix("\uFEFF").lineSequence()) {
         val line = raw.trim()
         when {
             line.startsWith("#EXTINF", true) -> {
                 name = nameRegex.find(line)?.groupValues?.get(1)?.trim().orEmpty()
+                logo = logoRegex.find(line)?.groupValues?.get(1)
                 groupRegex.find(line)?.let { group = it.groupValues[1] } ?: run { group = "" }
             }
             line.startsWith("#EXTGRP:", true) -> group = line.substringAfter(':').trim()
@@ -343,8 +343,8 @@ fun parseM3u(text: String): List<Channel> {
                     if (it.startsWith("User-Agent=", true)) agent = it.substringAfter('=')
                     if (it.startsWith("Referer=", true)) referer = it.substringAfter('=')
                 }
-                result.add(Channel(name.ifBlank { "Kanal ${result.size + 1}" }, line.substringBefore('|'), group.ifBlank { "Diğer" }, agent, referer))
-                name = ""; group = ""; agent = null; referer = null
+                result.add(Channel(name.ifBlank { "Kanal ${result.size + 1}" }, line.substringBefore('|'), group.ifBlank { "Diğer" }, logo, agent, referer))
+                name = ""; group = ""; agent = null; referer = null; logo = null
             }
         }
     }
